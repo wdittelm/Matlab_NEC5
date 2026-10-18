@@ -356,38 +356,61 @@ classdef nec5Handler < handle
         end
 
         function plotSwr(obj)
-            % Static SWR plot (no zoom/pan, fixed axes) with a trace point.
-            
+            % Static SWR plot with a compressed lower scale and a top "Inf" label.
+
             if isempty(obj.SwrData)
                 error("No SWR data yet. Call sweepSwr first.");
             end
+
             f = obj.SwrData.frequencyMHz;
             v = obj.SwrData.swr;
+
+            finiteV = v(isfinite(v) & v >= 1);
+            if isempty(finiteV)
+                finiteV = 1;
+            end
+
+            yMin = 1;
+            yTop = 20;
+
+            vPlot = v;
+            vPlot(~isfinite(vPlot)) = yTop;
+            vPlot(vPlot > yTop) = yTop;
 
             fig = figure("Name", "SWR vs Frequency", "Color", "w");
             ax = axes("Parent", fig);
             hold(ax, "on")
-            plot(ax, f, v, "LineWidth", 1.5);
+            plot(ax, f, vPlot, "LineWidth", 1.5);
+
             grid(ax, "on")
             box(ax, "on")
+            set(ax, "YScale", "log")
             xlabel(ax, "Frequency (MHz)")
             ylabel(ax, "SWR")
             title(ax, "SWR vs Frequency (Z_0 = " + obj.Z0Ohms + " \Omega)")
 
-            % ---- fixed scale
             xl = [min(f) max(f)];
-            if xl(1) == xl(2), xl = xl + [-0.5 0.5]; end
+            if xl(1) == xl(2)
+                xl = xl + [-0.5 0.5];
+            end
             xlim(ax, xl)
-            ylim(ax, obj.SwrYLim)
+            ylim(ax, [yMin yTop])
 
-            % ---- trace point + readout
+            tickVals = [1 1.1 1.5 2 3 5 10 20];
+            yticks(ax, tickVals)
+            yticklabels(ax, ["1","1.1","1.5","2","3","5","10","Inf"])
+
+            tickLabels = compose("%g", tickVals);
+            tickLabels(end) = "Inf";
+            yticks(ax, tickVals)
+            yticklabels(ax, tickLabels)
+
             marker = plot(ax, NaN, NaN, "o", "MarkerSize", 9, ...
                 "MarkerFaceColor", [0.85 0.2 0.2], "MarkerEdgeColor", "k");
             label = text(ax, 0.02, 0.96, "", "Units", "normalized", ...
                 "VerticalAlignment", "top", "BackgroundColor", "w", ...
                 "EdgeColor", [0.6 0.6 0.6], "Margin", 4);
 
-            % ---- lock the view
             disableDefaultInteractivity(ax);
             ax.Toolbar.Visible = "off";
 
@@ -402,7 +425,7 @@ classdef nec5Handler < handle
 
             nec5Handler.applyLightStyle(fig);
 
-            [~, iBest] = min(v);                       % start on the best match
+            [~, iBest] = min(v);
             nec5Handler.setSwrTrace(fig, iBest);
             setappdata(fig, "swrIdx", iBest);
 
@@ -414,6 +437,9 @@ classdef nec5Handler < handle
                 obj.Results.swrGraph.figureHandle = fig;
             end
         end
+
+
+
 
         %% ----------------------------------------------------- wire currents
         function T = parseWireCurrents(obj)
