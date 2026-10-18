@@ -147,6 +147,8 @@ This project would not exist without the people who built the Numerical Electrom
 - **LLNL's Innovation and Partnerships Office (IPO)**, for making NEC-5 available for licensing so that individual users like me in academia and from the general public can use it for advanced electromagnetics simulation.
 - **Roy Lewallen, W7EL**, whose EZNEC set the standard for a friendly NEC interface and inspired this one.
 
+------------------------------------------------------------------------------------------------------------------------------------------
+
 
 ## Disclaimer
 
