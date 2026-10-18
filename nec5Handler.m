@@ -24,6 +24,7 @@ classdef nec5Handler < handle
         UseParallel        (1,1) logical = true      % sweepSwr: split frequencies across workers
         SweepWorkers       (1,1) double = 0          % sweepSwr pool size; 0 = use the open pool / MATLAB default
         SwrYLim            (1,2) double = [1 10]     % fixed SWR axis range on the SWR plot
+        SaveImages         (1,1) logical = true      % false skips the PNG exports and the .fig files
         PatternDynamicRangeDb (1,1) double = 40      % color range of the 3-D wireframe (dB below peak)
     end
 
@@ -83,15 +84,22 @@ classdef nec5Handler < handle
             % Columns are converted to meters here, so NEC always sees meters.
             % A header with no unit is assumed to already be in meters.
             obj.GroundCfg = struct();
-            geo = readtable(obj.SpreadsheetFile, Sheet="Geometry", ...
-                VariableNamingRule="preserve");
-            obj.Geometry  = nec5Handler.normalizeGeometryUnits(geo);
-            obj.RunConfig = readtable(obj.SpreadsheetFile, Sheet="Run");
+            t0 = tic;
+            [geo, obj.RunConfig, how] = nec5Handler.readSheets(obj.SpreadsheetFile);
+            obj.Geometry = nec5Handler.normalizeGeometryUnits(geo);
+            fprintf("Spreadsheet (%s) loaded in %.2f s\n", how, toc(t0));
 
             nec5Handler.mustHaveVars(obj.Geometry, ...
                 ["X1","Y1","Z1","X2","Y2","Z2","Diameter","Segments"]);
             nec5Handler.mustHaveVars(obj.RunConfig, ["FeedWire","FeedSegment"]);
             obj.resolveFeed();          % needs a FeedCurrent or FeedVoltage column
+        end
+
+        function updateSpreadsheet(obj)
+            nec5Handler.updateSpreadsheetCache(obj.SpreadsheetFile);
+            obj.Geometry = table();
+            obj.RunConfig = table();
+            obj.GroundCfg = struct();
         end
 
         %% -------------------------------------------- .nec file creator
@@ -398,7 +406,7 @@ classdef nec5Handler < handle
             nec5Handler.setSwrTrace(fig, iBest);
             setappdata(fig, "swrIdx", iBest);
 
-            if obj.RunFolder ~= ""
+            if obj.SaveImages && obj.RunFolder ~= ""
                 saveas(fig, fullfile(obj.RunFolder, "swr_plot.png"));
                 savefig(fig, fullfile(obj.RunFolder, "swr_plot.fig"));
             end
@@ -510,7 +518,7 @@ classdef nec5Handler < handle
             end
 
             fig = obj.Results.farFieldGraph.figureHandle;
-            if ~isempty(fig) && isgraphics(fig)
+            if obj.SaveImages && ~isempty(fig) && isgraphics(fig)
                 % .fig keeps the tabs and sliders
                 savefig(fig, fullfile(obj.RunFolder, "farfield_pattern.fig"));
 
@@ -565,7 +573,7 @@ classdef nec5Handler < handle
 
             if ownFigure
                 nec5Handler.applyLightStyle(fig);
-                if obj.RunFolder ~= ""
+                if obj.SaveImages && obj.RunFolder ~= ""
                     nec5Handler.exportAxes(ax, fullfile(obj.RunFolder, "geometry_3d.png"));
                 end
             end
@@ -576,6 +584,22 @@ classdef nec5Handler < handle
                           "segment", obj.RunConfig.FeedSegment(1));
             obj.Results.farFieldGraph.figureHandle = ...
                 nec5Handler.plotFarField3D(obj.Results.farFieldGraph, obj.Geometry, feed);
+        end
+    end
+
+    methods (Static)
+        function updateSpreadsheetCache(url)
+            url = string(url);
+            if ~startsWith(url, "http", IgnoreCase=true)
+                disp("The spreadsheet is a local file; nothing to update.");
+                return
+            end
+            t0 = tic;
+            geo = readtable(url, Sheet="Geometry", VariableNamingRule="preserve");
+            runCfg = readtable(url, Sheet="Run");
+            f = nec5Handler.cacheFile(url);
+            save(f, "geo", "runCfg");
+            fprintf("Spreadsheet updated in %.2f s and stored at %s\n", toc(t0), f);
         end
     end
 
@@ -857,6 +881,51 @@ classdef nec5Handler < handle
     end
 
     methods (Static, Access = private)
+        function [geo, runCfg, how] = readSheets(file)
+            persistent cache
+            file = string(file);
+
+            if startsWith(file, "http", IgnoreCase=true)
+                matFile = nec5Handler.cacheFile(file);
+                if isfile(matFile)
+                    S = load(matFile);
+                    geo = S.geo;
+                    runCfg = S.runCfg;
+                    how = "stored local copy";
+                    return
+                end
+                geo = readtable(file, Sheet="Geometry", VariableNamingRule="preserve");
+                runCfg = readtable(file, Sheet="Run");
+                save(matFile, "geo", "runCfg");
+                how = "downloaded and stored locally";
+                return
+            end
+
+            how = "local file";
+            d = dir(char(file));
+            if ~isempty(d) && ~isempty(cache) && cache.file == file && cache.date == d(1).datenum
+                geo = cache.geo;
+                runCfg = cache.runCfg;
+                how = "local file, unchanged";
+                return
+            end
+
+            geo = readtable(file, Sheet="Geometry", VariableNamingRule="preserve");
+            runCfg = readtable(file, Sheet="Run");
+
+            if ~isempty(d)
+                cache = struct("file", file, "date", d(1).datenum, "geo", geo, "runCfg", runCfg);
+            end
+        end
+
+        function f = cacheFile(url)
+            folder = fullfile(string(prefdir), "nec5Handler_sheet");
+            if ~isfolder(folder), mkdir(folder); end
+            tok = regexp(char(url), '/spreadsheets/d/([A-Za-z0-9_-]+)', 'tokens', 'once');
+            if isempty(tok), id = "sheet"; else, id = string(tok{1}); end
+            f = fullfile(folder, id + ".mat");
+        end
+
         function v = firstCell(col)
             if iscell(col), v = col{1}; else, v = col(1); end
         end
@@ -1034,33 +1103,30 @@ classdef nec5Handler < handle
         end
 
         function data = parseNumericSection(lines, startIdx, minCols)
-            buf = nan(numel(lines) - startIdx + 1, minCols);
-            n = 0;
-            collecting = false;
+            data = zeros(0, minCols);
+            rest = strtrim(lines(startIdx:end));
 
-            for k = startIdx:numel(lines)
-                line = strtrim(lines(k));
-
-                if line == ""
-                    if collecting
-                        break
-                    else
-                        continue
-                    end
-                end
-
-                values = nec5Handler.parseNumericValues(line);
-
-                if numel(values) >= minCols
-                    collecting = true;
-                    n = n + 1;
-                    buf(n, :) = values(1:minCols);
-                elseif collecting
-                    break
-                end
+            isData = startsWith(rest, ["0","1","2","3","4","5","6","7","8","9","-","+","."]);
+            k0 = find(isData, 1);
+            if isempty(k0)
+                return
             end
 
-            data = buf(1:n, :);
+            kBlank = find(strlength(rest(k0:end)) == 0, 1);
+            if isempty(kBlank)
+                kEnd = numel(rest);
+            else
+                kEnd = k0 + kBlank - 2;
+            end
+
+            num = '([-+]?(?:\d+\.?\d*|\.\d+)(?:[Ee][-+]?\d+)?)';
+            pat = ['^' num repmat(['\s+' num], 1, minCols - 1)];
+            txt = char(strjoin(rest(k0:kEnd), newline));
+            tok = regexp(txt, pat, 'tokens', 'lineanchors');
+            if isempty(tok)
+                return
+            end
+            data = str2double(vertcat(tok{:}));
         end
 
         function values = parseNumericValues(line)
