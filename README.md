@@ -158,6 +158,7 @@ This is an independent project. It is not affiliated with, endorsed by, or suppo
 
 <!-- TODO: add a LICENSE file and name it here. -->
 The code in this repository is released under the license in the `LICENSE` file. That license covers only the code in this repository. NEC-5 is licensed separately by LLNL and is not part of it.
+## Because this repo is private, there is no license as of now.
 
 ---
 
