@@ -156,11 +156,5 @@ This project would not exist without the people who built the Numerical Electrom
 
 This is an independent project. It is not affiliated with, endorsed by, or supported by LLNL, the U.S. Department of Energy, or the authors of EZNEC. Results come from NEC-5 and depend on how the model is built, so check them against measurements and your own judgment before relying on them.
 
-## License
 
-<!-- TODO: add a LICENSE file and name it here. -->
-The code in this repository is released under the license in the `LICENSE` file. That license covers only the code in this repository. NEC-5 is licensed separately by LLNL and is not part of it.
-## Because this repo is private, there is no license as of now.
-
----
 
