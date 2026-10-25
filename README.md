@@ -6,7 +6,7 @@ A MATLAB toolkit for running **NEC-5** antenna models straight from a spreadshee
 
 The majority of the code in this repository was written during mid-Summer 2026. 
 
-> ## ⚠️ NEC-5 is not included in this repository
+> ## NEC-5 is not included in this repository
 >
 > This repository does **not** contain Lawrence Livermore National Laboratory's (LLNL) NEC-5 engine or its technical manuals. That software is available only under license from LLNL and is subject to strict export-control restrictions. Redistributing it here would violate the license agreement.
 >
