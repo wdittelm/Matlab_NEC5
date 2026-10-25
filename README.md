@@ -4,6 +4,8 @@
 
 A MATLAB toolkit for running **NEC-5** antenna models straight from a spreadsheet and exploring the results in a modern interface. It is based on the workflow of the legacy EZNEC application, with faster processing and a refreshed UI.
 
+Additionally, this toolkit contains a Genetic Algorithm (GA) optimizer that can tune compromised fan-style antenna systems down to a specified SWR by adjusting element lengths. Tested on a 5-band inverted-v half-wave dipole, the algorithm was able to tune to a 1.19 mean SWR across all bands.
+
 The majority of the code in this repository was written during mid-Summer 2026. 
 
 > ## NEC-5 is not included in this repository
