@@ -4,7 +4,11 @@
 
 A MATLAB toolkit for running **NEC-5** antenna models straight from a spreadsheet and exploring the results in a modern interface. It is based on the workflow of the legacy EZNEC application, with faster processing and a refreshed UI.
 
-> ## ⚠️ NEC-5 is not included in this repository
+Additionally, this toolkit contains a Genetic Algorithm (GA) optimizer that can tune compromised fan-style antenna systems down to a specified SWR by adjusting element lengths. Tested on a 5-band inverted-v half-wave dipole, the algorithm was able to tune to a 1.19 mean SWR across all bands.
+
+The majority of the code in this repository was written during mid-Summer 2026. 
+
+> ## NEC-5 is not included in this repository
 >
 > This repository does **not** contain Lawrence Livermore National Laboratory's (LLNL) NEC-5 engine or its technical manuals. That software is available only under license from LLNL and is subject to strict export-control restrictions. Redistributing it here would violate the license agreement.
 >
@@ -154,10 +158,5 @@ This project would not exist without the people who built the Numerical Electrom
 
 This is an independent project. It is not affiliated with, endorsed by, or supported by LLNL, the U.S. Department of Energy, or the authors of EZNEC. Results come from NEC-5 and depend on how the model is built, so check them against measurements and your own judgment before relying on them.
 
-## License
 
-<!-- TODO: add a LICENSE file and name it here. -->
-The code in this repository is released under the license in the `LICENSE` file. That license covers only the code in this repository. NEC-5 is licensed separately by LLNL and is not part of it.
-
----
 
