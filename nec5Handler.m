@@ -1,14 +1,7 @@
 classdef nec5Handler < handle
     % nec5Handler  Spreadsheet-driven NECv5 workflow.
     %
-    %   r = nec5Handler("antenna.xlsx", "C:\nec\nec5.exe", "C:\work");
-    %   results = r.run();
-    %
-    %   Or step by step:
-    %   r.loadSpreadsheet();
-    %   r.writeNecDeck();     
-    %   r.runNec();
-    %   ...
+ 
 
     properties
         SpreadsheetFile (1,1) string                 % local .xlsx path or Google Sheets URL
@@ -26,6 +19,12 @@ classdef nec5Handler < handle
         SwrYLim            (1,2) double = [1 10]     % fixed SWR axis range on the SWR plot
         SaveImages         (1,1) logical = true      % false skips the PNG exports and the .fig files
         PatternDynamicRangeDb (1,1) double = 40      % color range of the 3-D wireframe (dB below peak)
+        CopperSigma        (1,1) double = 5.8e7      % S/m
+        AluminumSigma      (1,1) double = 3.77e7     % S/m
+        InsulationRefMHz   (1,1) double = 14         % frequency used for the insulation velocity factor
+        GeometrySheet      (1,1) string = "Geometry" % tab holding the wire geometry
+        RunSheet           (1,1) string = "Run"      % tab holding the run settings
+        GroundCardType     (1,1) double = 2          % 2 = Sommerfeld, 0 = faster reflection-coefficient ground
     end
 
     properties (Access = private)
@@ -85,7 +84,7 @@ classdef nec5Handler < handle
             % A header with no unit is assumed to already be in meters.
             obj.GroundCfg = struct();
             t0 = tic;
-            [geo, obj.RunConfig, how] = nec5Handler.readSheets(obj.SpreadsheetFile);
+            [geo, obj.RunConfig, how] = nec5Handler.readSheets(obj.SpreadsheetFile, obj.GeometrySheet, obj.RunSheet);
             obj.Geometry = nec5Handler.normalizeGeometryUnits(geo);
             fprintf("Spreadsheet (%s) loaded in %.2f s\n", how, toc(t0));
 
@@ -93,13 +92,88 @@ classdef nec5Handler < handle
                 ["X1","Y1","Z1","X2","Y2","Z2","Diameter","Segments"]);
             nec5Handler.mustHaveVars(obj.RunConfig, ["FeedWire","FeedSegment"]);
             obj.resolveFeed();          % needs a FeedCurrent or FeedVoltage column
+            wp = obj.wireProperties();
+            nMat = nnz(wp.sigma > 0);
+            nIns = nnz(wp.dLperM > 0);
+            fprintf("Wire loading: %d wires with finite conductivity, %d wires with insulation\n", nMat, nIns);
+            if nMat == 0 && nIns == 0
+                warning("No Material or insulation columns found in the loaded Geometry table, so no LD cards will be written. Columns found: %s", ...
+                    strjoin(string(obj.Geometry.Properties.VariableNames), ", "));
+            end
         end
 
         function updateSpreadsheet(obj)
-            nec5Handler.updateSpreadsheetCache(obj.SpreadsheetFile);
+            nec5Handler.updateSpreadsheetCache(obj.SpreadsheetFile, obj.GeometrySheet, obj.RunSheet);
             obj.Geometry = table();
             obj.RunConfig = table();
             obj.GroundCfg = struct();
+        end
+
+        function writeFreqListDeck(obj, inputFile, geometry, freqsMHz)
+            runCfg = obj.RunConfig;
+            fid = fopen(inputFile, 'w');
+            if fid < 0
+                error("Could not open %s for writing.", inputFile);
+            end
+            c = onCleanup(@() fclose(fid)); %#ok<NASGU>
+
+            fprintf(fid, "CM Optimizer evaluation\n");
+            fprintf(fid, "CE\n");
+            for k = 1:height(geometry)
+                r = geometry(k,:);
+                fprintf(fid, "GW %d %d %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n", ...
+                    k, r.Segments, r.X1, r.Y1, r.Z1, r.X2, r.Y2, r.Z2, r.Diameter / 2);
+            end
+            fprintf(fid, "GE 0\n");
+
+            g = obj.resolveGround();
+            switch g.type
+                case "real"
+                    fprintf(fid, "GN %d 0 0 0 %.6g %.6g\n", obj.GroundCardType, g.epsr, g.sigma);
+                case "perfect"
+                    fprintf(fid, "GN 1 0 0 0 0.0 0.0\n");
+                otherwise
+            end
+            obj.writeWireLoads(fid);
+
+            [feedMode, feedVal] = obj.resolveFeed();
+            exType = 0;
+            if feedMode == "current", exType = 4; end
+            fprintf(fid, "EX %d %d %d 0 %.9g 0.0\n", exType, ...
+                runCfg.FeedWire(1), runCfg.FeedSegment(1), feedVal);
+
+            for f = freqsMHz(:).'
+                fprintf(fid, "FR 0 1 0 0 %.6f 0.000000\n", f);
+                fprintf(fid, "XQ 0\n");
+            end
+            fprintf(fid, "EN\n");
+        end
+
+        function applyGeometry(obj, geometry)
+            obj.Geometry = geometry;
+        end
+
+        function setGround(obj, sigma, epsr)
+            % Overrides the soil from the Run sheet (real ground) until the sheet is
+            % loaded again. sigma in S/m, epsr = relative dielectric constant.
+            if isempty(obj.RunConfig)
+                obj.loadSpreadsheet();
+            end
+            g = obj.resolveGround();
+            g.type = "real";
+            g.sigma = sigma;
+            g.epsr = epsr;
+            obj.GroundCfg = g;
+        end
+
+        function pool = startPool(obj)
+            pool = obj.ensurePool();
+        end
+
+        function startNewRun(obj, name)
+            obj.RunName = string(name);
+            obj.RunFolder = "";
+            obj.prepareRunFolder();
         end
 
         %% -------------------------------------------- .nec file creator
@@ -208,7 +282,7 @@ classdef nec5Handler < handle
             azimuthDeg   = unique(ff.azimuthDeg);
             elevationDeg = unique(ff.elevationDeg);
 
-            % Place each row on the grid; directions NEC did not report stay NaN.
+            % Place each row on the grid
             [~, ia] = ismember(ff.azimuthDeg,   azimuthDeg);
             [~, ie] = ismember(ff.elevationDeg, elevationDeg);
             gainDb = nan(numel(elevationDeg), numel(azimuthDeg));
@@ -356,8 +430,6 @@ classdef nec5Handler < handle
         end
 
         function plotSwr(obj)
-            % Static SWR plot with a compressed lower scale and a top "Inf" label.
-
             if isempty(obj.SwrData)
                 error("No SWR data yet. Call sweepSwr first.");
             end
@@ -365,26 +437,23 @@ classdef nec5Handler < handle
             f = obj.SwrData.frequencyMHz;
             v = obj.SwrData.swr;
 
-            finiteV = v(isfinite(v) & v >= 1);
-            if isempty(finiteV)
-                finiteV = 1;
-            end
-
-            yMin = 1;
-            yTop = 20;
-
-            vPlot = v;
-            vPlot(~isfinite(vPlot)) = yTop;
-            vPlot(vPlot > yTop) = yTop;
+            gam = (v - 1) ./ (v + 1);
+            gam(~isfinite(v)) = 1;
+            gam = min(max(gam, 0), 1);
 
             fig = figure("Name", "SWR vs Frequency", "Color", "w");
             ax = axes("Parent", fig);
             hold(ax, "on")
-            plot(ax, f, vPlot, "LineWidth", 1.5);
+
+            minorSwr = [1.2 1.3 1.4 1.6 1.7 1.8 1.9 2.5 4 6 7 8 9 15 20 30 50];
+            for m = (minorSwr - 1) ./ (minorSwr + 1)
+                yline(ax, m, ":", "Color", [0.85 0.85 0.85], "HandleVisibility", "off");
+            end
+
+            plot(ax, f, gam, "LineWidth", 1.5);
 
             grid(ax, "on")
             box(ax, "on")
-            set(ax, "YScale", "log")
             xlabel(ax, "Frequency (MHz)")
             ylabel(ax, "SWR")
             title(ax, "SWR vs Frequency (Z_0 = " + obj.Z0Ohms + " \Omega)")
@@ -394,15 +463,14 @@ classdef nec5Handler < handle
                 xl = xl + [-0.5 0.5];
             end
             xlim(ax, xl)
-            ylim(ax, [yMin yTop])
+            ylim(ax, [0 1])
 
-            tickVals = [1 1.1 1.5 2 3 5 10 20];
-            yticks(ax, tickVals)
-            yticklabels(ax, ["1","1.1","1.5","2","3","5","10","Inf"])
-
-            tickLabels = compose("%g", tickVals);
-            tickLabels(end) = "Inf";
-            yticks(ax, tickVals)
+            tickSwr = [1 1.1 1.5 2 3 5 10 Inf];
+            tickG = (tickSwr - 1) ./ (tickSwr + 1);
+            tickG(isinf(tickSwr)) = 1;
+            tickLabels = compose("%g", tickSwr);
+            tickLabels(isinf(tickSwr)) = "INF";
+            yticks(ax, tickG)
             yticklabels(ax, tickLabels)
 
             marker = plot(ax, NaN, NaN, "o", "MarkerSize", 9, ...
@@ -415,7 +483,7 @@ classdef nec5Handler < handle
             ax.Toolbar.Visible = "off";
 
             fig.UserData = struct("ax", ax, "marker", marker, "label", label, ...
-                "f", f, "v", v, ...
+                "f", f, "v", v, "g", gam, ...
                 "R", obj.SwrData.resistanceOhm, "X", obj.SwrData.reactanceOhm, ...
                 "z0", obj.Z0Ohms, "dragging", false);
 
@@ -437,7 +505,7 @@ classdef nec5Handler < handle
                 obj.Results.swrGraph.figureHandle = fig;
             end
         end
-
+        
 
 
 
@@ -614,23 +682,102 @@ classdef nec5Handler < handle
     end
 
     methods (Static)
-        function updateSpreadsheetCache(url)
-            url = string(url);
+        function updateSpreadsheetCache(url, geoSheet, runSheet)
+            arguments
+                url      (1,1) string
+                geoSheet (1,1) string = "Geometry"
+                runSheet (1,1) string = "Run"
+            end
             if ~startsWith(url, "http", IgnoreCase=true)
                 disp("The spreadsheet is a local file; nothing to update.");
                 return
             end
             t0 = tic;
-            geo = readtable(url, Sheet="Geometry", VariableNamingRule="preserve");
-            runCfg = readtable(url, Sheet="Run");
-            f = nec5Handler.cacheFile(url);
-            save(f, "geo", "runCfg");
-            fprintf("Spreadsheet updated in %.2f s and stored at %s\n", toc(t0), f);
+            nec5Handler.readTab(url, geoSheet, true, true);
+            nec5Handler.readTab(url, runSheet, false, true);
+            fprintf("Tabs '%s' and '%s' updated in %.2f s\n", geoSheet, runSheet, toc(t0));
+        end
+
+        function tf = hasStoredCopy(url, geoSheet, runSheet)
+            arguments
+                url      (1,1) string
+                geoSheet (1,1) string = "Geometry"
+                runSheet (1,1) string = "Run"
+            end
+            if ~startsWith(url, "http", IgnoreCase=true)
+                tf = isfile(url);
+                return
+            end
+            tf = isfile(nec5Handler.cacheFile(url, geoSheet)) && isfile(nec5Handler.cacheFile(url, runSheet));
         end
     end
 
     %% ------------------------------------------------------------ private
     methods (Access = private)
+        function wp = wireProperties(obj)
+            G = obj.Geometry;
+            n = height(G);
+            names = string(G.Properties.VariableNames);
+            key = lower(regexprep(names, '[^A-Za-z]', ''));
+
+            wp = struct("sigma", zeros(n,1), "dLperM", zeros(n,1), "vf", ones(n,1));
+
+            isEps = contains(key, "dielec") | contains(key, "permit") | contains(key, "epsr");
+            isThk = (contains(key, "insul") | contains(key, "coat") | contains(key, "thick")) & ~isEps;
+            iMat = find(contains(key, "material") | contains(key, "metal"), 1);
+            iThk = find(isThk, 1);
+            iEps = find(isEps, 1);
+
+            if ~isempty(iMat)
+                mats = string(G.(char(names(iMat))));
+                mats(ismissing(mats)) = "";
+                for k = 1:n
+                    m = lower(strtrim(mats(k)));
+                    if m == "" || contains(m, "copper") || m == "cu"
+                        wp.sigma(k) = obj.CopperSigma;
+                    elseif contains(m, "alum")
+                        wp.sigma(k) = obj.AluminumSigma;
+                    elseif contains(m, "perfect") || contains(m, "lossless") || contains(m, "none")
+                        wp.sigma(k) = 0;
+                    else
+                        error("Unknown wire material '%s' on wire %d (use Copper, Aluminum or Perfect).", m, k);
+                    end
+                end
+            end
+
+            if ~isempty(iThk) && ~isempty(iEps)
+                thk = nec5Handler.numericColumn(G.(char(names(iThk))));
+                eps = nec5Handler.numericColumn(G.(char(names(iEps))));
+                tok = regexp(char(names(iThk)), '[\(\[]\s*([A-Za-z]+)\s*[\)\]]', 'tokens', 'once');
+                if isempty(tok), unit = "mm"; else, unit = string(tok{1}); end
+                thk = thk * nec5Handler.unitScale(unit);
+                thk(isnan(thk)) = 0;
+                eps(isnan(eps)) = 1;
+
+                R0 = 299.792458 / obj.InsulationRefMHz / (2*pi);
+                for k = 1:n
+                    if thk(k) <= 0 || eps(k) <= 1, continue, end
+                    a = G.Diameter(k) / 2;
+                    b = a + thk(k);
+                    R = max(R0, 10 * b);
+                    wp.vf(k) = sqrt((log(b/a)/eps(k) + log(R/b)) / log(R/a));
+                    wp.dLperM(k) = 2e-7 * log(R/a) * (1 / wp.vf(k)^2 - 1);
+                end
+            end
+        end
+
+        function writeWireLoads(obj, fid)
+            wp = obj.wireProperties();
+            for k = 1:numel(wp.sigma)
+                if wp.sigma(k) > 0
+                    fprintf(fid, "LD 5 %d 0 0 %.6g\n", k, wp.sigma(k));
+                end
+                if wp.dLperM(k) > 0
+                    fprintf(fid, "LD 2 %d 0 0 0 %.6g 0\n", k, wp.dLperM(k));
+                end
+            end
+        end
+
         function [mode, val] = resolveFeed(obj)
             % The Run sheet gives the source as FeedCurrent (amps) or FeedVoltage
             
@@ -784,16 +931,16 @@ classdef nec5Handler < handle
             g = obj.resolveGround();
             switch g.type
                 case "real"        % Sommerfeld/Norton
-                    fprintf(fid, "GN 2 0 0 0 %.6g %.6g\n", g.epsr, g.sigma);
+                    fprintf(fid, "GN %d 0 0 0 %.6g %.6g\n", obj.GroundCardType, g.epsr, g.sigma);
                 case "perfect"
                     fprintf(fid, "GN 1 0 0 0 0.0 0.0\n");
                 otherwise          % free space
             end
-
+            obj.writeWireLoads(fid);
             % EX I1 I2 I3 I4 F1 F2
             %   I1 = 0 voltage source, 4 current source
             %   I2 = tag (FeedWire), I3 = segment within that tag (FeedSegment)
-            %   I4 = 0 puts the source at the center of the segment
+            %   I4 = 0: the sign of I3 picks the segment end (negative = end 1, positive = end 2)
             %   F1/F2 = real/imag part of the voltage (V) or current (A)
             [feedMode, feedVal] = obj.resolveFeed();
             exType = 0;
@@ -907,49 +1054,98 @@ classdef nec5Handler < handle
     end
 
     methods (Static, Access = private)
-        function [geo, runCfg, how] = readSheets(file)
+
+        function v = numericColumn(col)
+            if isnumeric(col)
+                v = double(col(:));
+            else
+                v = str2double(string(col(:)));
+            end
+        end
+        function [geo, runCfg, how] = readSheets(file, geoSheet, runSheet)
             persistent cache
             file = string(file);
 
             if startsWith(file, "http", IgnoreCase=true)
-                matFile = nec5Handler.cacheFile(file);
-                if isfile(matFile)
-                    S = load(matFile);
-                    geo = S.geo;
-                    runCfg = S.runCfg;
+                stored = isfile(nec5Handler.cacheFile(file, geoSheet)) && ...
+                         isfile(nec5Handler.cacheFile(file, runSheet));
+                geo = nec5Handler.readTab(file, geoSheet, true, false);
+                runCfg = nec5Handler.readTab(file, runSheet, false, false);
+                if stored
                     how = "stored local copy";
-                    return
+                else
+                    how = "downloaded and stored locally";
                 end
-                geo = readtable(file, Sheet="Geometry", VariableNamingRule="preserve");
-                runCfg = readtable(file, Sheet="Run");
-                save(matFile, "geo", "runCfg");
-                how = "downloaded and stored locally";
                 return
             end
 
             how = "local file";
             d = dir(char(file));
-            if ~isempty(d) && ~isempty(cache) && cache.file == file && cache.date == d(1).datenum
+            if ~isempty(d) && ~isempty(cache) && cache.file == file && cache.date == d(1).datenum ...
+                    && cache.geoSheet == geoSheet && cache.runSheet == runSheet
                 geo = cache.geo;
                 runCfg = cache.runCfg;
                 how = "local file, unchanged";
                 return
             end
 
-            geo = readtable(file, Sheet="Geometry", VariableNamingRule="preserve");
-            runCfg = readtable(file, Sheet="Run");
+            geo = readtable(file, Sheet=geoSheet, VariableNamingRule="preserve");
+            runCfg = readtable(file, Sheet=runSheet);
 
             if ~isempty(d)
-                cache = struct("file", file, "date", d(1).datenum, "geo", geo, "runCfg", runCfg);
+                cache = struct("file", file, "date", d(1).datenum, "geoSheet", geoSheet, ...
+                    "runSheet", runSheet, "geo", geo, "runCfg", runCfg);
             end
         end
 
-        function f = cacheFile(url)
+        function t = readTab(url, sheetName, preserve, refresh)
+            f = nec5Handler.cacheFile(url, sheetName);
+            if ~refresh && isfile(f)
+                S = load(f);
+                t = S.t;
+                return
+            end
+            try
+                t = nec5Handler.readTabRaw(url, sheetName, preserve);
+            catch err
+                names = nec5Handler.tabNames(url);
+                hit = names(strcmpi(strtrim(names), strtrim(sheetName)));
+                if ~isempty(hit)
+                    t = nec5Handler.readTabRaw(url, hit(1), preserve);
+                elseif isempty(names)
+                    error("Could not read tab '%s' (%s). Check the exact tab name.", sheetName, err.message);
+                else
+                    error("Tab '%s' was not found. Tabs in this spreadsheet: %s", ...
+                        sheetName, strjoin(names, ", "));
+                end
+            end
+            save(f, "t");
+        end
+
+        function t = readTabRaw(url, sheetName, preserve)
+            if preserve
+                t = readtable(url, Sheet=sheetName, VariableNamingRule="preserve");
+            else
+                t = readtable(url, Sheet=sheetName);
+            end
+        end
+
+        function names = tabNames(url)
+            try
+                names = string(sheetnames(url));
+            catch
+                names = strings(0, 1);
+            end
+            names = names(:);
+        end
+
+        function f = cacheFile(url, sheetName)
             folder = fullfile(string(prefdir), "nec5Handler_sheet");
             if ~isfolder(folder), mkdir(folder); end
             tok = regexp(char(url), '/spreadsheets/d/([A-Za-z0-9_-]+)', 'tokens', 'once');
             if isempty(tok), id = "sheet"; else, id = string(tok{1}); end
-            f = fullfile(folder, id + ".mat");
+            tab = string(matlab.lang.makeValidName(char(sheetName)));
+            f = fullfile(folder, id + "__" + tab + ".mat");
         end
 
         function v = firstCell(col)
@@ -1006,9 +1202,8 @@ classdef nec5Handler < handle
 
         function setSwrTrace(fig, i)
             s = fig.UserData;
-            yTop = s.ax.YLim(2);
             s.marker.XData = s.f(i);
-            s.marker.YData = min(s.v(i), yTop);          % Inf SWR sits on the top edge
+            s.marker.YData = s.g(i);
 
             Z = complex(s.R(i), s.X(i));
             gam = abs((Z - s.z0) / (Z + s.z0));
@@ -1466,10 +1661,12 @@ classdef nec5Handler < handle
             sg = feed.segment;
             if w >= 1 && w <= n
                 nseg = G.Segments(w);
-                if sg < 1 || sg > nseg, sg = 1; end
+                sa = abs(sg);
+                if sa < 1 || sa > nseg, sa = 1; end
+                if sg < 0, tt = (sa - 1) / nseg; else, tt = sa / nseg; end
                 p1 = [G.X1(w) G.Y1(w) G.Z1(w)];
                 p2 = [G.X2(w) G.Y2(w) G.Z2(w)];
-                fp = p1 + (sg - 0.5) / nseg * (p2 - p1);
+                fp = p1 + tt * (p2 - p1);
                 plot3(ax, fp(1), fp(2), fp(3), "o", "MarkerSize", 8, ...
                     "MarkerFaceColor", [0.85 0.2 0.2], "MarkerEdgeColor", "k");
             end
